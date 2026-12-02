@@ -1,11 +1,11 @@
 # Instructions: Download a Book
 
-You only need your O'Reilly email and password. Authentication uses a `cookies.json` session file exported from your logged-in browser.
+You only need your O'Reilly email and password to log in to the website. Authentication for downloads uses a `cookies.json` session file exported from your logged-in browser.
 
 ## 1. Setup
 
 ```shell
-git clone https://github.com/lorenzodifuccia/safaribooks.git
+git clone https://github.com/reicunny/safaribooks.git
 cd safaribooks/
 pip3 install -r requirements.txt
 ```

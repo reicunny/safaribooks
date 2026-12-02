@@ -1,185 +1,333 @@
 # SafariBooks
-Download and generate *EPUB* of your favorite books from [*Safari Books Online*](https://www.safaribooksonline.com) library.  
-I'm not responsible for the use of this program, this is only for *personal* and *educational* purpose.  
-Before any usage please read the *O'Reilly*'s [Terms of Service](https://learning.oreilly.com/terms/).  
 
-<a href='https://ko-fi.com/Y8Y0MPEGU' target='_blank'><img height='80' style='border:0px;height:60px;' src='https://storage.ko-fi.com/cdn/kofi6.png?v=6' border='0' alt='Buy Me a Coffee at ko-fi.com'/></a>
+Download and generate *EPUB* files from your [O'Reilly](https://learning.oreilly.com) (Safari Books Online) library.
 
-## ✨✨ *Attention needed* ✨✨
-- This project is no longer actively maintained.  
-- *Login through `safaribooks` no longer works due to changes in ORLY APIs.*
-- *The program needs a major refactor to include new features and integrate new APIs.*
-- **However... it still work for downloading books.**  
-(Use SSO hack: log in via browser, then copy cookies into `cookies.json`, see below and issues. Love ❤️)
+[![Build executables](https://github.com/reicunny/safaribooks/actions/workflows/build.yml/badge.svg)](https://github.com/reicunny/safaribooks/actions/workflows/build.yml)
 
----
+> **Fork notice:** This is the [reicunny/safaribooks](https://github.com/reicunny/safaribooks) fork of
+> [lorenzodifuccia/safaribooks](https://github.com/lorenzodifuccia/safaribooks). The upstream project is no
+> longer actively maintained, so this fork continues it with an O'Reilly **v2 API** migration, cookie-based
+> authentication, batch downloads, Windows/Unicode fixes, and a native **Go port** in [`safaribooks-go/`](safaribooks-go/).
 
-## Overview:
-  * [Requirements & Setup](#requirements--setup)
-  * [Usage](#usage)
-  * [Single Sign-On (SSO), Company, University Login](https://github.com/lorenzodifuccia/safaribooks/issues/150#issuecomment-555423085)
-  * [Calibre EPUB conversion](https://github.com/lorenzodifuccia/safaribooks#calibre-epub-conversion)
-  * [Example: Download *Test-Driven Development with Python, 2nd Edition*](#download-test-driven-development-with-python-2nd-edition)
-  * [Example: Use or not the `--kindle` option](#use-or-not-the---kindle-option)
+**Disclaimer:** This program is intended for *personal* and *educational* use only. You are responsible for
+how you use it. Please read O'Reilly's [Terms of Service](https://learning.oreilly.com/terms/) before use.
 
-## Requirements & Setup:
-First of all, it requires `python3` and `pip3` or `pipenv` to be installed.  
+## Overview
+
+- [What changed in this fork](#what-changed-in-this-fork)
+- [Python or Go?](#python-or-go)
+- [Requirements & setup](#requirements--setup)
+- [Authentication](#authentication)
+- [Usage: Python](#usage-python)
+- [Usage: Go](#usage-go)
+- [Output and resume behavior](#output-and-resume-behavior)
+- [Standalone builds and CI](#standalone-builds-and-ci)
+- [Calibre EPUB conversion](#calibre-epub-conversion)
+- [Troubleshooting](#troubleshooting)
+- [Development and tests](#development-and-tests)
+- [Project layout](#project-layout)
+- [Credits and license](#credits-and-license)
+
+## What changed in this fork
+
+- **O'Reilly v2 API support.** Book metadata, spine, table of contents, chapter files, stylesheets, and images
+  now use the current `/api/v2/` endpoints. The old v1 API and credential login no longer work.
+- **Cookie-only authentication.** Authentication uses a `cookies.json` session exported from a logged-in
+  browser. The `--cred` / `--login` password flow has been removed. `retrieve_cookies.py` automates the export.
+- **Flexible cookie formats.** `cookies.json` may be either a `{"name": "value"}` object or a cookie-exporter
+  list shaped like `[{"name": "...", "value": "..."}]`. Truncated or malformed files produce actionable errors.
+- **Batch downloads.** Pass multiple book IDs in one run, or a text file with one ID per line. Blank lines and
+  duplicate IDs are skipped, and `LF`, `CRLF`, and `CR` line endings are handled.
+- **New `--cookies` option.** Point at a session file anywhere instead of always using the default location.
+- **Windows and Unicode fixes.** Logs are written as UTF-8, console output degrades gracefully on legacy code
+  pages, and non-ASCII author/title names no longer break directory creation.
+- **Correct v2 asset paths.** Chapter and image URLs keep their archive subdirectory (for example
+  `.../files/Text/titlepage.xhtml`), so assets are downloaded from the right location.
+- **Reliable frozen executables.** PyInstaller builds resolve `cookies.json`, `Books/`, and logs next to the
+  executable instead of inside the temporary extraction directory.
+- **Go port.** [`safaribooks-go/`](safaribooks-go/) rebuilds the downloader for Go with bounded concurrency,
+  streaming downloads, deterministic EPUB output, resume support, live multi-book progress, and one-time
+  session verification per run.
+- **Tests and CI.** A Python `unittest` regression suite, Go unit/integration tests, and GitHub Actions builds
+  for Linux and Windows.
+
+## Python or Go?
+
+Both implementations download the same books and produce the same `Books/<Title> (<ID>)/<ID>.epub` layout.
+
+| | Python (`safaribooks.py`) | Go (`safaribooks-go/`) |
+| --- | --- | --- |
+| Runtime | Python 3 + `lxml` / `requests` | Single native binary |
+| API | O'Reilly v2 | O'Reilly v2 |
+| Authentication | `cookies.json` | `cookies.json` |
+| Multiple books / ID files | Yes | Yes |
+| Resume existing downloads | Yes | Yes |
+| Kindle CSS (`--kindle`) | Yes | Yes |
+| Concurrent downloads | No | Yes (`--workers`) |
+| Live progress | Per-phase | Unified per-book progress, multi-book display |
+| Install | `pip3 install -r requirements.txt` | `go build` or CI artifact |
+
+Use the Python version if you already have Python set up or want the original implementation. Use the Go
+version for faster downloads, a single executable with no runtime dependencies, and concurrent fetching.
+
+## Requirements & setup
+
+### Python
+
+Requires `python3` and `pip3`.
+
 ```shell
-$ git clone https://github.com/lorenzodifuccia/safaribooks.git
-Cloning into 'safaribooks'...
+git clone https://github.com/reicunny/safaribooks.git
+cd safaribooks
+pip3 install -r requirements.txt
+```
 
-$ cd safaribooks/
-$ pip3 install -r requirements.txt
+The Python implementation depends on:
 
-OR
-
-$ pipenv install && pipenv shell
-```  
-
-The program depends of only two **Python _3_** modules:
-```python3
+```text
 lxml>=4.1.1
 requests>=2.20.0
+browser-cookie3>=0.19.1   # only needed for retrieve_cookies.py
 ```
-  
-## Usage:
-Authentication uses a `cookies.json` session file (see
-[INSTRUCTIONS.md](INSTRUCTIONS.md), or run `python3 retrieve_cookies.py`
-to export it from your logged-in browser). Then choose a book from the
-library and replace the X-es with its ID:
+
+Chrome or Firefox is needed if you use `retrieve_cookies.py` to export cookies.
+
+### Go
+
+Requires Go 1.22 or newer.
 
 ```shell
-$ python3 safaribooks.py XXXXXXXXXXXXX
+cd safaribooks-go
+go build -trimpath -ldflags="-s -w" -o safaribooks .
 ```
 
-The ID is the digits that you find in the URL of the book description page:  
-`https://www.safaribooksonline.com/library/view/book-name/XXXXXXXXXXXXX/`  
-Like: `https://www.safaribooksonline.com/library/view/test-driven-development-with/9781491958698/`  
-  
-#### Program options:
+Or use the Makefile:
+
 ```shell
-$ python3 safaribooks.py --help
-usage: safaribooks.py [--cookies <PATH>] [--kindle] [--preserve-log]
-                      [--help]
-                      <BOOK ID> [<BOOK ID> ...]
-
-Download and generate an EPUB of your favorite books from Safari Books Online.
-
-positional arguments:
-  <BOOK ID>            One or more book digits IDs that you want to download.
-                       You can find them in the URL (X-es):
-                       `https://learning.oreilly.com/library/view/book-
-                       name/XXXXXXXXXXXXX/` Alternatively, pass a text file
-                       with one ID per line (e.g. `python safaribooks.py
-                       IDs.txt`).
-
-optional arguments:
-  --cookies <PATH>   Path to the `cookies.json` session file. Defaults to
-                     `cookies.json` next to the program.
-  --kindle             Add some CSS rules that block overflow on `table` and
-                       `pre` elements. Use this option if you're going to
-                       export the EPUB to E-Readers like Amazon Kindle.
-  --preserve-log       Leave the `info_XXXXXXXXXXXXX.log` file even if there
-                       isn't any error.
-  --help               Show this help message.
+cd safaribooks-go
+make build      # builds safaribooks-go/safaribooks
 ```
 
-You can download several books in one run, and/or pass a text file with
-one ID per line (blank lines ignored, duplicates skipped, `LF`/`CRLF`/`CR`
-all handled):
+Both implementations honor the standard `HTTPS_PROXY` environment variable for outbound HTTP(S) requests.
+
+## Authentication
+
+The downloader no longer accepts an email and password. It uses the session cookies from a browser where you
+are already logged in.
+
+1. Open Chrome or Firefox and log in at <https://learning.oreilly.com/login/>.
+2. Confirm you can open <https://learning.oreilly.com/home2/>.
+3. Export the cookies:
+
 ```shell
-$ python3 safaribooks.py 0642572230302 9798341623590 9781836207474
-$ python3 safaribooks.py IDs.txt
+python3 retrieve_cookies.py
 ```
-  
-The program saves your session cookies back into `cookies.json` on every
-run, so repeat downloads work until the session expires. If a download
-says `Out-of-Session`, just re-export `cookies.json` from your logged-in
-browser (see [INSTRUCTIONS.md](INSTRUCTIONS.md)).
 
-Pay attention if you use a shared PC, because everyone that has access to your files can steal your session.
+This writes `cookies.json` next to the script. To write it elsewhere:
 
-You can configure proxies by setting on your system the environment variable `HTTPS_PROXY`.
-
-#### Calibre EPUB conversion
-**Important**: since the script only download HTML pages and create a raw EPUB, many of the CSS and XML/HTML directives are wrong for an E-Reader. To ensure best quality of the output, I suggest you to always convert the `EPUB` obtained by the script to standard-`EPUB` with [Calibre](https://calibre-ebook.com/).
-You can also use the command-line version of Calibre with `ebook-convert`, e.g.:
-```bash
-$ ebook-convert "XXXX/safaribooks/Books/Test-Driven Development with Python 2nd Edition (9781491958698)/9781491958698.epub" "XXXX/safaribooks/Books/Test-Driven Development with Python 2nd Edition (9781491958698)/9781491958698_CLEAR.epub"
+```shell
+python3 retrieve_cookies.py --output ~/oreilly-cookies.json
 ```
-After the execution, you can read the `9781491958698_CLEAR.epub` in every E-Reader and delete all other files.
 
-The program offers also an option to ensure best compatibilities for who wants to export the `EPUB` to E-Readers like Amazon Kindle: `--kindle`, it blocks overflow on `table` and `pre` elements (see [example](#use-or-not-the---kindle-option)).  
-In this case, I suggest you to convert the `EPUB` to `AZW3` with Calibre or to `MOBI`, remember in this case to select `Ignore margins` in the conversion options:  
-  
-![Calibre IgnoreMargins](https://github.com/lorenzodifuccia/cloudflare/raw/master/Images/safaribooks/safaribooks_calibre_IgnoreMargins.png "Select Ignore margins")  
-  
-## Examples:
-  * ## Download [Test-Driven Development with Python, 2nd Edition](https://www.safaribooksonline.com/library/view/test-driven-development-with/9781491958698/):  
-    ```shell
-    $ python3 safaribooks.py 9781491958698
+If automatic export is blocked by your browser, use one of these alternatives:
 
-           ____     ___         _ 
-          / __/__ _/ _/__ _____(_)
-         _\ \/ _ `/ _/ _ `/ __/ / 
-        /___/\_,_/_/ \_,_/_/ /_/  
-          / _ )___  ___  / /__ ___
-         / _  / _ \/ _ \/  '_/(_-<
-        /____/\___/\___/_/\_\/___/
+- Run the browser-console snippet from
+  [issue #358](https://github.com/lorenzodifuccia/safaribooks/issues/358) on a logged-in
+  `learning.oreilly.com` page and save the printed JSON as `cookies.json`.
+- Export cookies with a browser extension. The accepted list format is
+  `[{"name": "...", "value": "..."}]`.
+- `retrieve_cookies.py` only exports O'Reilly cookies (`orm-jwt`, `orm-rt`, and related session values).
 
-    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    [-] Successfully authenticated.
-    [*] Retrieving book info... 
-    [-] Title: Test-Driven Development with Python, 2nd Edition                     
-    [-] Authors: Harry J.W. Percival                                                
-    [-] Identifier: 9781491958698                                                   
-    [-] ISBN: 9781491958704                                                         
-    [-] Publishers: O'Reilly Media, Inc.                                            
-    [-] Rights: Copyright © O'Reilly Media, Inc.                                    
-    [-] Description: By taking you through the development of a real web application 
-    from beginning to end, the second edition of this hands-on guide demonstrates the 
-    practical advantages of test-driven development (TDD) with Python. You’ll learn 
-    how to write and run tests before building each part of your app, and then develop
-    the minimum amount of code required to pass those tests. The result? Clean code
-    that works.In the process, you’ll learn the basics of Django, Selenium, Git, 
-    jQuery, and Mock, along with curre...
-    [-] Release Date: 2017-08-18
-    [-] URL: https://learning.oreilly.com/library/view/test-driven-development-with/9781491958698/
-    [*] Retrieving book chapters...                                                 
-    [*] Output directory:                                                           
-        /XXXX/safaribooks/Books/Test-Driven Development with Python 2nd Edition (9781491958698)
-    [-] Downloading book contents... (53 chapters)                                  
-        [#####################################################################] 100%
-    [-] Downloading book CSSs... (2 files)                                          
-        [#####################################################################] 100%
-    [-] Downloading book images... (142 files)                                      
-        [#####################################################################] 100%
-    [-] Creating EPUB file...                                                       
-    [*] Done: /XXXX/safaribooks/Books/Test-Driven Development with Python 2nd Edition 
-    (9781491958698)/9781491958698.epub
-    
-        If you like it, please * this project on GitHub to make it known:
-            https://github.com/lorenzodifuccia/safaribooks
-        e don't forget to renew your Safari Books Online subscription:
-            https://learning.oreilly.com
-    
-    [!] Bye!!
-    ```  
-     The result will be (opening the `EPUB` file with Calibre):  
+`cookies.json` is your session: do not share it, and do not commit it. It is git-ignored. Sessions are
+short-lived; if a download reports `Out-of-Session`, repeat the export step. The Python program writes rotated
+cookies back after each successful download, and the Go port does the same after each successful book.
 
-    ![Book Appearance](https://github.com/lorenzodifuccia/cloudflare/raw/master/Images/safaribooks/safaribooks_example01_TDD.png "Book opened with Calibre")  
- 
-  * ## Use or not the `--kindle` option:
-    ```bash
-    $ python3 safaribooks.py --kindle 9781491958698
-    ```  
-    On the right, the book created with `--kindle` option, on the left without (default):  
-    
-    ![NoKindle Option](https://github.com/lorenzodifuccia/cloudflare/raw/master/Images/safaribooks/safaribooks_example02_NoKindle.png "Version compare")  
-    
----  
-  
-## Thanks!!
-For any kind of problem, please don't hesitate to open an issue here on *GitHub*.  
-  
-*Lorenzo Di Fuccia*
+See [INSTRUCTIONS.md](INSTRUCTIONS.md) for a step-by-step walkthrough.
+
+## Usage: Python
+
+Choose a book and use the digits from its URL:
+
+```text
+https://learning.oreilly.com/library/view/book-name/XXXXXXXXXXXXX/
+```
+
+For example, `.../test-driven-development-with/9781491958698/` means the book ID is `9781491958698`.
+
+```shell
+python3 safaribooks.py 9781491958698
+```
+
+Download several books at once, or read IDs from a file:
+
+```shell
+python3 safaribooks.py 0642572230302 9798341623590 9781836207474
+python3 safaribooks.py IDs.txt
+```
+
+Options:
+
+| Option | Description |
+| --- | --- |
+| `--cookies <PATH>` | Path to the `cookies.json` session file. Defaults to `cookies.json` next to the program (or next to the executable for frozen builds). |
+| `--kindle` | Add CSS rules that prevent overflow on `table` and `pre` elements. Use this when converting for Kindle or other e-readers. |
+| `--preserve-log` | Keep `info_<ID>.log` even when the download succeeds. |
+| `--help` | Show the full help message. |
+
+Examples:
+
+```shell
+python3 safaribooks.py --kindle 9781491958698
+python3 safaribooks.py --cookies ~/oreilly-cookies.json 9781491958698
+```
+
+When downloading multiple books, the program prints a `=== Book X/Y: <ID> ===` header before each book and
+continues with the remaining books if one fails. At the end it reports any failed IDs.
+
+## Usage: Go
+
+Build the binary first (see [Requirements & setup](#requirements--setup)). The Go binary uses the current
+working directory for `Books/`, `cookies.json`, and `info_<ID>.log`. These examples run from the repository
+root, where `retrieve_cookies.py` writes `cookies.json` by default:
+
+```shell
+./safaribooks-go/safaribooks 9781491958698
+./safaribooks-go/safaribooks 0642572230302 9798341623590 9781836207474
+./safaribooks-go/safaribooks IDs.txt
+./safaribooks-go/safaribooks --kindle 9781491958698
+./safaribooks-go/safaribooks --workers 24 9781491958698
+./safaribooks-go/safaribooks --cookies /path/to/cookies.json 9781491958698
+```
+
+Options:
+
+| Option | Description |
+| --- | --- |
+| `--cookies <PATH>` | Path to the session file. Defaults to `./cookies.json` in the current directory. |
+| `--kindle` | Add overflow fixes for `table` and `pre` elements. |
+| `--preserve-log` | Keep `info_<ID>.log` on success. |
+| `--workers <N>` | Concurrent download/parse workers. Defaults to `clamp(2 × GOMAXPROCS, 4, 16)`. |
+| `--help` | Show the full help message. |
+
+To keep the output inside `safaribooks-go/` instead, run the binary from that directory and pass
+`--cookies ../cookies.json` (or place a copy of the session file there).
+
+A text-file argument is detected when the path exists (or ends in `.txt` / contains a path separator). IDs are
+deduplicated while preserving first-seen order. `LF`, `CRLF`, bare `CR`, and a UTF-8 BOM are accepted. The Go
+port also supports the same two `cookies.json` formats as the Python version.
+
+For implementation details, benchmarks, and design notes, see [`safaribooks-go/README.md`](safaribooks-go/README.md).
+
+## Output and resume behavior
+
+Both implementations write:
+
+```text
+Books/<Title> (<ID>)/<ID>.epub
+```
+
+Existing chapter, CSS, and image files are reused, so an interrupted download can be resumed by running the
+same command again. To force a completely clean download, delete the `Books/<Title> (<ID>)` directory.
+
+On success, `info_<ID>.log` is removed unless `--preserve-log` is used. Log files are written as UTF-8, and
+console output falls back to replacement characters when the terminal cannot encode a character.
+
+## Standalone builds and CI
+
+The [build workflow](.github/workflows/build.yml) runs on every push and can also be started manually. It
+produces downloadable workflow artifacts:
+
+| Artifact | Contents |
+| --- | --- |
+| `safaribooks-linux` | PyInstaller `safaribooks` and `retrieve-cookies` executables |
+| `safaribooks-windows` | Windows `.exe` versions of the same tools |
+| `safaribooks-go-linux` | Native Go `safaribooks-go` binary |
+| `safaribooks-go-windows` | Native Go `safaribooks-go.exe` binary |
+
+To build the Python executables locally:
+
+```shell
+pip3 install -r requirements.txt pyinstaller
+python3 -m PyInstaller --onefile --name safaribooks safaribooks.py
+python3 -m PyInstaller --onefile --name retrieve-cookies retrieve_cookies.py
+```
+
+Frozen builds keep `cookies.json`, `Books/`, and log files next to the executable.
+
+To build the Go binary locally:
+
+```shell
+cd safaribooks-go
+go build -trimpath -ldflags="-s -w" -o safaribooks .
+```
+
+## Calibre EPUB conversion
+
+The script downloads HTML pages and creates a raw EPUB. Many CSS and XML/HTML directives are not ideal for
+e-readers, so converting the result with [Calibre](https://calibre-ebook.com/) is recommended:
+
+```shell
+ebook-convert "Books/<Title> (<ID>)/<ID>.epub" "Books/<Title> (<ID>)/<ID>_CLEAR.epub"
+```
+
+After conversion, `_CLEAR.epub` is the file to read on your e-reader; the other files can be deleted.
+
+For Kindle, use `--kindle` and consider converting the EPUB to `AZW3` or `MOBI`. When converting to `MOBI`,
+select **Ignore margins** in Calibre's conversion options.
+
+## Troubleshooting
+
+| Message | Fix |
+| --- | --- |
+| `Login: unable to find cookies file` | Export `cookies.json` first (see [Authentication](#authentication)). |
+| `Login: invalid JSON ... Unterminated string` | The cookie file was truncated while copying. Re-export it with `retrieve_cookies.py` or re-copy the full console output. Validate with `python3 -m json.tool cookies.json`. |
+| `Authentication issue: unable to access profile page` | The session is invalid. Log in again and re-export the cookies. |
+| `API: Out-of-Session` | The session expired. Re-export `cookies.json` and retry. |
+| `API: book's not present ...` | The ID is wrong, or the book is not included in your subscription. |
+| Images or CSS missing after a resume | Delete the book's output directory and run the download again. |
+
+## Development and tests
+
+### Python
+
+The regression suite covers Unicode handling, v2 URL paths, TOC parsing, cookie loading, and related helpers.
+It uses only the standard library's `unittest`:
+
+```shell
+python3 -m unittest discover -s tests -v
+```
+
+### Go
+
+```shell
+cd safaribooks-go
+go test ./...          # unit tests + httptest end-to-end coverage
+go test -race ./...
+go vet ./...
+make bench             # benchmarks
+```
+
+The GitHub Actions workflow runs the Go tests and `go vet` before building the binaries.
+
+## Project layout
+
+| Path | Purpose |
+| --- | --- |
+| `safaribooks.py` | Python CLI downloader and EPUB builder |
+| `retrieve_cookies.py` | Exports O'Reilly cookies from a browser to `cookies.json` |
+| `safaribooks-go/` | Go port with its own README, Makefile, and tests |
+| `tests/` | Python regression tests |
+| `INSTRUCTIONS.md` | Step-by-step login, cookie export, and download guide |
+| `.github/workflows/build.yml` | Linux/Windows builds for the Python and Go executables |
+| `Books/` | Generated output (git-ignored) |
+
+## Credits and license
+
+This fork is based on [lorenzodifuccia/safaribooks](https://github.com/lorenzodifuccia/safaribooks) by
+Lorenzo Di Fuccia. Thanks to the original author and all upstream contributors. The original author's Ko-fi
+page is <https://ko-fi.com/Y8Y0MPEGU>.
+
+The project is distributed under the same license as the original: [WTFPL](LICENSE.md).
+
+For bugs or feature requests specific to this fork, open an issue at
+<https://github.com/reicunny/safaribooks/issues>.

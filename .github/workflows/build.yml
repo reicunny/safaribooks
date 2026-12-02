@@ -52,3 +52,49 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: dist/*
+
+  build-go:
+    name: Build Go (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: safaribooks-go-linux
+            binary: safaribooks-go
+          - os: windows-latest
+            artifact_name: safaribooks-go-windows
+            binary: safaribooks-go.exe
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: safaribooks-go/go.mod
+          cache-dependency-path: safaribooks-go/go.sum
+          check-latest: true
+
+      - name: Test Go port
+        working-directory: safaribooks-go
+        run: |
+          go test ./...
+          go vet ./...
+
+      - name: Build Go executable
+        working-directory: safaribooks-go
+        run: go build -trimpath -ldflags="-s -w" -o "${{ matrix.binary }}" .
+
+      - name: Smoke test Go executable
+        shell: bash
+        working-directory: safaribooks-go
+        run: ./${{ matrix.binary }} --help
+
+      - name: Upload Go executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: safaribooks-go/${{ matrix.binary }}

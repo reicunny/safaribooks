@@ -2,6 +2,7 @@ package main
 
 import (
 	"io"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,6 +26,29 @@ type Config struct {
 	Timeout     time.Duration
 	Stdout      io.Writer
 	Stderr      io.Writer
+
+	// Console and Progress are optional. runCLI shares one Console across all
+	// books so the logo and live progress bars are global to the run.
+	Console  *Console
+	Progress *ProgressSlot
+
+	// Auth is optional. A CLI run shares it across books so a verified
+	// session does not have to be checked again for every download.
+	Auth *AuthState
+}
+
+// AuthState records whether the session has already been verified during the
+// current run. Cookies themselves are persisted separately in cookies.json.
+type AuthState struct {
+	authenticated atomic.Bool
+}
+
+func (a *AuthState) Authenticated() bool {
+	return a.authenticated.Load()
+}
+
+func (a *AuthState) MarkAuthenticated() {
+	a.authenticated.Store(true)
 }
 
 func (c Config) workers() int {

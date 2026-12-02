@@ -40,14 +40,29 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 	if cfg.Stderr == nil {
 		cfg.Stderr = os.Stderr
 	}
+	console := cfg.Console
+	if console == nil && cfg.Progress != nil {
+		console = cfg.Progress.console
+	}
+	if console == nil {
+		console = newConsole(cfg.Stdout, cfg.Stderr)
+	}
+
+	slot := cfg.Progress
+	if slot == nil {
+		slot = console.AddBook("", bookID)
+	}
 
 	logPath := filepath.Join(cfg.HomeDir, "info_"+safeFilename(htmlEscape(bookID))+".log")
-	d, err := newDisplay(logPath, cfg.Stdout, cfg.Stderr)
+	d, err := newDisplayWithConsole(logPath, cfg.Stdout, cfg.Stderr, console)
 	if err != nil {
+		slot.Finish(false)
 		return fmt.Errorf("unable to open log file `%s`: %w", logPath, err)
 	}
+	d.slot = slot
 	success := false
 	defer func() {
+		d.FinishProgress(success)
 		d.Close()
 		if success {
 			d.removeLogIfClean(cfg.PreserveLog)
@@ -73,8 +88,10 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 	defer client.Close()
 
 	api := newAPI(client, d, bookID)
-	if err := api.CheckLogin(ctx); err != nil {
-		return err
+	if cfg.Auth == nil || !cfg.Auth.Authenticated() {
+		if err := api.CheckLogin(ctx); err != nil {
+			return err
+		}
 	}
 
 	d.Info("Retrieving book info...", false)
@@ -82,6 +99,7 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 	if err != nil {
 		return err
 	}
+	d.SetBookTitle(info.Title)
 	d.BookInfo(info)
 
 	d.Info("Retrieving book chapters...", false)
@@ -108,7 +126,7 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 
 	workers := cfg.workers()
 	d.Info(fmt.Sprintf("Downloading book contents... (%d chapters)", len(chapters)), true)
-	d.ResetState()
+	d.StartPhase("chapters", len(chapters))
 
 	imageURLs := collectImageURLs(chapters, bookID, client.baseStr)
 	results := make([]chapterResult, len(chapters))
@@ -220,7 +238,7 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 	}
 
 	d.Info(fmt.Sprintf("Downloading book CSSs... (%d files)", len(cssList)), true)
-	d.ResetState()
+	d.StartPhase("styles", len(cssList))
 	completed.Store(0)
 	cssErr := forEachConcurrent(ctx, workers, len(cssList), func(ctx context.Context, i int) error {
 		url := cssList[i]
@@ -261,7 +279,7 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 	}
 
 	d.Info(fmt.Sprintf("Downloading book images... (%d files)", len(imageJobs)), true)
-	d.ResetState()
+	d.StartPhase("images", len(imageJobs))
 	completed.Store(0)
 	imageErr := forEachConcurrent(ctx, workers, len(imageJobs), func(ctx context.Context, i int) error {
 		job := imageJobs[i]
@@ -281,7 +299,7 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 	}
 
 	d.Info("Creating EPUB file...", true)
-	d.ResetState()
+	d.StartPhase("epub", -1)
 
 	imageNames := make([]string, 0, len(imageJobs))
 	if entries, err := os.ReadDir(imagesPath); err == nil {
@@ -323,13 +341,21 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 		return d.Fatal("unable to create EPUB: " + err.Error())
 	}
 
+	cookiesSaved := true
 	if data, err := json.Marshal(client.Cookies()); err == nil {
 		if err := writeFileAtomic(cfg.CookiesPath, data); err != nil {
 			d.Errorf("unable to save cookies: " + err.Error())
+			cookiesSaved = false
 		}
+	} else {
+		cookiesSaved = false
 	}
 
+	d.FinishProgress(true)
 	d.Done(epubPath)
+	if cookiesSaved && cfg.Auth != nil {
+		cfg.Auth.MarkAuthenticated()
+	}
 	success = true
 	return nil
 }

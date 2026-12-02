@@ -61,6 +61,21 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	console := newConsole(stdout, stderr)
+	defer console.Finish()
+	console.Intro()
+
+	auth := &AuthState{}
+
+	slots := make([]*ProgressSlot, len(ids))
+	for i, id := range ids {
+		prefix := ""
+		if len(ids) > 1 {
+			prefix = fmt.Sprintf("Book %d/%d: ", i+1, len(ids))
+		}
+		slots[i] = console.AddBook(prefix, id)
+	}
+
 	cfg := Config{
 		HomeDir:     home,
 		CookiesPath: opts.cookies,
@@ -70,6 +85,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		Timeout:     60 * time.Second,
 		Stdout:      stdout,
 		Stderr:      stderr,
+		Console:     console,
+		Auth:        auth,
 	}
 	if cfg.CookiesPath != "" {
 		cfg.CookiesPath = expandPath(cfg.CookiesPath)
@@ -80,19 +97,17 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 
 	failures := make([]string, 0)
 	for i, id := range ids {
-		if len(ids) > 1 {
-			fmt.Fprintf(stdout, "\n=== Book %d/%d: %s ===\n", i+1, len(ids), id)
-		}
+		cfg.Progress = slots[i]
 		if err := RunBook(context.Background(), cfg, id); err != nil {
 			failures = append(failures, id)
 			if !isDisplayed(err) {
-				fmt.Fprintf(stderr, "Error downloading book `%s`: %v\n", id, err)
+				console.PrintErr(fmt.Sprintf("Error downloading book `%s`: %v", id, err))
 			}
 		}
 	}
 
 	if len(failures) > 0 {
-		fmt.Fprintf(stderr, "Failed downloads (%d/%d): %s\n", len(failures), len(ids), strings.Join(failures, ", "))
+		console.PrintErr(fmt.Sprintf("Failed downloads (%d/%d): %s", len(failures), len(ids), strings.Join(failures, ", ")))
 		return 1
 	}
 	return 0

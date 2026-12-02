@@ -100,8 +100,15 @@ BenchmarkRenderXHTML-2         ~3.3 µs/op
 
 ## Notes / deliberate changes
 
-- Concurrent asset downloads can reorder log lines/progress updates, but file
-  names, stylesheet indices and EPUB spine order are deterministic.
+- Concurrent asset downloads can reorder per-book log lines, but file names,
+  stylesheet indices and EPUB spine order are deterministic.
+- The logo is printed once per run. Each book gets one live progress bar that
+  folds chapters, stylesheets, images and EPUB packaging into a single
+  percentage; when stdout is not a terminal, progress falls back to one line
+  per phase instead of redrawing in place.
+- The session is verified once per run and reused for the remaining books.
+  Cookies, including rotated tokens, are written back to `cookies.json` after
+  each successful book.
 - The previous `<ID>.epub` is excluded from the new archive (the Python
   implementation could zip the old EPUB into the new one).
 - `toc.ncx` titles/authors and `content.opf` values are XML-escaped.

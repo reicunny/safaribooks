@@ -23,9 +23,10 @@ func TestRunBookIntegration(t *testing.T) {
 	ch1HTML := `<html><body><div id="sbo-rt-content"><h1>Chapter 1</h1>` +
 		`<img src="assets/fig.png"><svg><g><image xlink:href="assets/fig.png"/></g></svg></div></body></html>`
 
-	var defaultCoverHits, titleHits, ch1Hits, figHits, mainCSSHits, extraCSSHits atomic.Int64
+	var profileHits, defaultCoverHits, titleHits, ch1Hits, figHits, mainCSSHits, extraCSSHits atomic.Int64
 	mux := http.NewServeMux()
 	mux.HandleFunc("/profile/", func(w http.ResponseWriter, r *http.Request) {
+		profileHits.Add(1)
 		http.SetCookie(w, &http.Cookie{Name: "orm-rt", Value: "updated", Path: "/"})
 		io.WriteString(w, `{"user_type":"Member"}`)
 	})
@@ -140,6 +141,7 @@ func TestRunBookIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	auth := &AuthState{}
 	cfg := Config{
 		HomeDir:     home,
 		CookiesPath: cookiesPath,
@@ -147,9 +149,13 @@ func TestRunBookIntegration(t *testing.T) {
 		Workers:     4,
 		Stdout:      io.Discard,
 		Stderr:      io.Discard,
+		Auth:        auth,
 	}
 	if err := RunBook(context.Background(), cfg, bookID); err != nil {
 		t.Fatalf("RunBook: %v", err)
+	}
+	if !auth.Authenticated() {
+		t.Fatal("successful run did not mark the session authenticated")
 	}
 
 	bookPath := filepath.Join(home, "Books", "Test Book (123)")
@@ -264,6 +270,9 @@ func TestRunBookIntegration(t *testing.T) {
 	beforeExtra := extraCSSHits.Load()
 	if err := RunBook(context.Background(), cfg, bookID); err != nil {
 		t.Fatalf("second RunBook: %v", err)
+	}
+	if got := profileHits.Load(); got != 1 {
+		t.Fatalf("profile checked %d times, want 1 (session reused)", got)
 	}
 	if got := titleHits.Load(); got != beforeTitle {
 		t.Fatalf("title page re-fetched on resume: %d -> %d", beforeTitle, got)

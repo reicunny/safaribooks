@@ -65,6 +65,7 @@ Options:
 | `--kindle` | Add overflow fixes for `table` / `pre`. |
 | `--preserve-log` | Keep `info_<ID>.log` on success. |
 | `--workers <N>` | Concurrent HTTP/parse workers. |
+| `--rate <N>` | Max outbound HTTP requests per second across all workers (default `5`). |
 | `--help` | Usage. |
 
 Output:
@@ -109,6 +110,15 @@ BenchmarkRenderXHTML-2         ~3.3 µs/op
 - The session is verified once per run and reused for the remaining books.
   Cookies, including rotated tokens, are written back to `cookies.json` after
   each successful book.
+- Outbound requests are paced (default 5/s across all workers) and transient
+  `403`/`429`/`5xx` responses are retried with backoff. An Akamai
+  `Access Denied` page pauses all workers before retrying, so a CDN rate limit
+  no longer aborts a large book after a few seconds. If the block outlasts the
+  retries, the run stops with a clear message; fetched chapters are cached in
+  `.chapter-cache/` so a rerun resumes instead of starting over.
+- `--workers` controls parsing concurrency; `--rate` controls network
+  concurrency. Lower `--rate` if the CDN still returns 403, or raise it for
+  faster downloads when the connection is stable.
 - The previous `<ID>.epub` is excluded from the new archive (the Python
   implementation could zip the old EPUB into the new one).
 - `toc.ncx` titles/authors and `content.opf` values are XML-escaped.

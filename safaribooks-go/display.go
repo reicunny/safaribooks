@@ -671,12 +671,25 @@ func (d *Display) Errorf(msg string) {
 // Fatal mirrors Display.exit: it renders the error, points at the output
 // directory, saves the last request and returns an error for the caller.
 func (d *Display) Fatal(msg string) error {
+	return d.fatal(msg, false)
+}
+
+// FatalKeep is Fatal without the "delete the output directory" advice. It is
+// used for transient CDN blocks, where completed files should be resumed.
+func (d *Display) FatalKeep(msg string) error {
+	return d.fatal(msg, true)
+}
+
+func (d *Display) fatal(msg string, keepFiles bool) error {
 	d.Errorf(msg)
 
 	d.mu.Lock()
 	if d.outputDirSet {
-		d.writeOut(d.colored(shYellow, "[+]") +
-			" Please delete the output directory '" + d.outputDir + "' and restart the program.")
+		advice := " Please delete the output directory '" + d.outputDir + "' and restart the program."
+		if keepFiles {
+			advice = " Downloaded files are kept; rerun after the cooldown to resume."
+		}
+		d.writeOut(d.colored(shYellow, "[+]") + advice)
 	}
 	d.writeOut(d.colored(shBGRed, "[!]") + " Aborting...")
 	d.saveLastRequestLocked()

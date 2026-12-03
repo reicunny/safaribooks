@@ -196,6 +196,7 @@ root, where `retrieve_cookies.py` writes `cookies.json` by default:
 ./safaribooks-go/safaribooks IDs.txt
 ./safaribooks-go/safaribooks --kindle 9781491958698
 ./safaribooks-go/safaribooks --workers 24 9781491958698
+./safaribooks-go/safaribooks --rate 3 9781491958698
 ./safaribooks-go/safaribooks --cookies /path/to/cookies.json 9781491958698
 ```
 
@@ -207,6 +208,7 @@ Options:
 | `--kindle` | Add overflow fixes for `table` and `pre` elements. |
 | `--preserve-log` | Keep `info_<ID>.log` on success. |
 | `--workers <N>` | Concurrent download/parse workers. Defaults to `clamp(2 × GOMAXPROCS, 4, 16)`. |
+| `--rate <N>` | Max outbound HTTP requests per second across all workers. Defaults to `5`. |
 | `--help` | Show the full help message. |
 
 To keep the output inside `safaribooks-go/` instead, run the binary from that directory and pass
@@ -281,8 +283,9 @@ select **Ignore margins** in Calibre's conversion options.
 | --- | --- |
 | `Login: unable to find cookies file` | Export `cookies.json` first (see [Authentication](#authentication)). |
 | `Login: invalid JSON ... Unterminated string` | The cookie file was truncated while copying. Re-export it with `retrieve_cookies.py` or re-copy the full console output. Validate with `python3 -m json.tool cookies.json`. |
-| `Authentication issue: unable to access profile page` | The session is invalid. Log in again and re-export the cookies. |
+| `Authentication issue: unable to access profile page` | The session is invalid, **or** the CDN is temporarily blocking the client. If the log shows `Server: AkamaiGHost` / `Access Denied`, wait a few minutes and retry; the cookies are still valid. |
 | `API: Out-of-Session` | The session expired. Re-export `cookies.json` and retry. |
+| `403` / `Access Denied` / `AkamaiGHost` | O'Reilly's CDN rate limit. The Go client now paces requests and retries automatically; lower `--rate` if it persists. Progress is kept, so a rerun resumes. |
 | `API: book's not present ...` | The ID is wrong, or the book is not included in your subscription. |
 | Images or CSS missing after a resume | Delete the book's output directory and run the download again. |
 

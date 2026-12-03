@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,12 @@ var copyBufPool = sync.Pool{
 		return &b
 	},
 }
+
+// cdnBlockedError marks a request that ultimately failed because Akamai was
+// rate-limiting the client. RunBook keeps downloaded files in that case.
+type cdnBlockedError struct{ msg string }
+
+func (e *cdnBlockedError) Error() string { return e.msg }
 
 // RunBook downloads one book and writes its EPUB.
 func RunBook(ctx context.Context, cfg Config, bookID string) error {
@@ -123,6 +130,11 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 			return d.Fatal(fmt.Sprintf("unable to create directory `%s`: %v", dir, err))
 		}
 	}
+	// Raw chapter HTML is cached until every page is written. Chapter pages
+	// cannot be written as they arrive because their CSS indices are only
+	// final after all chapters are parsed, so this cache is what makes a run
+	// interrupted by a CDN block resume without re-downloading the book.
+	chapterCacheDir := filepath.Join(bookPath, ".chapter-cache")
 
 	workers := cfg.workers()
 	d.Info(fmt.Sprintf("Downloading book contents... (%d chapters)", len(chapters)), true)
@@ -142,25 +154,12 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 			return nil
 		}
 
-		resp, err := client.Get(ctx, ch.ContentURL, acceptDefault, true)
+		cachePath := filepath.Join(chapterCacheDir, filename)
+		raw, cached, err := loadChapterRaw(ctx, client, d, ch, cachePath)
 		if err != nil {
-			return fmt.Errorf("Crawler: error trying to retrieve this page: %s (%s)\n    From: %s: %v",
-				ch.Filename, ch.Title, ch.ContentURL, err)
+			return err
 		}
-		if resp.StatusCode != 200 {
-			preview, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			d.SetLastRequest(RequestRecord{
-				URL:     ch.ContentURL,
-				Status:  resp.StatusCode,
-				Headers: headersString(resp.Header),
-				Body:    string(preview),
-			})
-			return fmt.Errorf("Crawler: error trying to retrieve this page: %s (%s)\n    From: %s (HTTP %d)",
-				ch.Filename, ch.Title, ch.ContentURL, resp.StatusCode)
-		}
-		page, parseErr := parseChapterPage(resp.Body, bookID, info.WebURL, chapterStylesheets(ch), i == 0)
-		_ = resp.Body.Close()
+		page, parseErr := parseChapterPage(bytes.NewReader(raw), bookID, info.WebURL, chapterStylesheets(ch), i == 0)
 		if parseErr != nil {
 			if parseErr == errNoBookContent {
 				return fmt.Errorf("Parser: book content's corrupted or not present: %s (%s)",
@@ -169,11 +168,19 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 			return fmt.Errorf("Parser: error trying to parse HTML of this page: %s (%s): %v",
 				ch.Filename, ch.Title, parseErr)
 		}
+		if !cached {
+			if err := writeFileAtomic(cachePath, raw); err != nil {
+				d.Log(fmt.Sprintf("Unable to cache chapter %s: %v", filename, err))
+			}
+		}
 		results[i].Page = page
 		d.State(len(chapters), int(completed.Add(1)))
 		return nil
 	})
 	if chapterErr != nil {
+		if _, ok := chapterErr.(*cdnBlockedError); ok {
+			return d.FatalKeep(chapterErr.Error())
+		}
 		return d.Fatal(chapterErr.Error())
 	}
 
@@ -236,6 +243,10 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 	if pageErr != nil {
 		return d.Fatal("Parser: unable to write chapter page: " + pageErr.Error())
 	}
+	// Every page is on disk, so the raw cache is no longer needed. If this run
+	// is interrupted before this point, the cache lets the rerun skip network
+	// requests for chapters that were already fetched.
+	_ = os.RemoveAll(chapterCacheDir)
 
 	d.Info(fmt.Sprintf("Downloading book CSSs... (%d files)", len(cssList)), true)
 	d.StartPhase("styles", len(cssList))
@@ -358,6 +369,45 @@ func RunBook(ctx context.Context, cfg Config, bookID string) error {
 	}
 	success = true
 	return nil
+}
+
+// loadChapterRaw returns a chapter's raw HTML, preferring cachePath so a run
+// interrupted during the chapter phase does not re-download completed
+// chapters. cached reports whether the bytes came from disk.
+func loadChapterRaw(ctx context.Context, client *Client, d *Display, ch Chapter, cachePath string) (raw []byte, cached bool, err error) {
+	if data, readErr := os.ReadFile(cachePath); readErr == nil {
+		d.Log("Using cached chapter: " + ch.Filename)
+		return data, true, nil
+	}
+
+	resp, err := client.Get(ctx, ch.ContentURL, acceptDefault, true)
+	if err != nil {
+		return nil, false, fmt.Errorf("Crawler: error trying to retrieve this page: %s (%s)\n    From: %s: %v",
+			ch.Filename, ch.Title, ch.ContentURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		preview, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		d.SetLastRequest(RequestRecord{
+			URL:     ch.ContentURL,
+			Status:  resp.StatusCode,
+			Headers: headersString(resp.Header),
+			Body:    string(preview),
+		})
+		if resp.StatusCode == 403 && isAkamaiBlock(resp, preview) {
+			return nil, false, &cdnBlockedError{msg: fmt.Sprintf("Crawler: %s while retrieving %s (%s).\n"+
+				"    Wait a few minutes and rerun; do not delete the output directory.",
+				cdnBlockedMsg, ch.Filename, ch.Title)}
+		}
+		return nil, false, fmt.Errorf("Crawler: error trying to retrieve this page: %s (%s)\n    From: %s (HTTP %d)",
+			ch.Filename, ch.Title, ch.ContentURL, resp.StatusCode)
+	}
+	raw, err = io.ReadAll(io.LimitReader(resp.Body, 128<<20))
+	if err != nil {
+		return nil, false, fmt.Errorf("Crawler: error reading this page: %s (%s)\n    From: %s: %v",
+			ch.Filename, ch.Title, ch.ContentURL, err)
+	}
+	return raw, false, nil
 }
 
 func chapterFile(name string) string {

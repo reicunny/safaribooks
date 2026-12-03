@@ -71,6 +71,7 @@ python3 safaribooks.py --preserve-log 9781491958698
 - `Login: unable to find cookies.json`: you skipped step 3.
 - `Login: invalid JSON in ... Unterminated string ...`: your `cookies.json` was truncated while copying from the console (char 3144 means it ends mid-value). Re-copy the full output with right-click > Copy, use the Blob-download snippet from issue #358, or run `python3 retrieve_cookies.py`. Check with `python3 -m json.tool cookies.json`.
 - `Authentication issue: unable to access profile page`: session invalid. Repeat steps 2-3.
+- `403` / `Access Denied` / `Server: AkamaiGHost`: O'Reilly's CDN is rate-limiting. Wait a few minutes; the session cookies are usually still valid. The Go client now paces and retries automatically.
 - `API: Out-of-Session`: session expired. Repeat steps 2-3.
 - `API: book's not present...`: wrong ID or book not in your subscription.
 - Images/CSS incomplete after resume: delete the book output folder and run again.

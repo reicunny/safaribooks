@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +18,7 @@ type cliArgs struct {
 	kindle      bool
 	preserveLog bool
 	workers     int
+	rate        float64
 	help        bool
 	rawIDs      []string
 }
@@ -76,12 +78,18 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		slots[i] = console.AddBook(prefix, id)
 	}
 
+	rate := opts.rate
+	if rate <= 0 {
+		rate = 5
+	}
+
 	cfg := Config{
 		HomeDir:     home,
 		CookiesPath: opts.cookies,
 		Kindle:      opts.kindle,
 		PreserveLog: opts.preserveLog,
 		Workers:     opts.workers,
+		Rate:        rate,
 		Timeout:     60 * time.Second,
 		Stdout:      stdout,
 		Stderr:      stderr,
@@ -165,6 +173,22 @@ func parseCLI(args []string) (cliArgs, error) {
 				return opts, err
 			}
 			opts.workers = n
+		case arg == "--rate":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("argument --rate: expected one argument")
+			}
+			i++
+			r, err := parseRate(args[i])
+			if err != nil {
+				return opts, err
+			}
+			opts.rate = r
+		case strings.HasPrefix(arg, "--rate="):
+			r, err := parseRate(strings.TrimPrefix(arg, "--rate="))
+			if err != nil {
+				return opts, err
+			}
+			opts.rate = r
 		case strings.HasPrefix(arg, "-") && arg != "-":
 			return opts, fmt.Errorf("unrecognized argument: %s", arg)
 		default:
@@ -185,9 +209,17 @@ func parseWorkers(raw string) (int, error) {
 	return n, nil
 }
 
+func parseRate(raw string) (float64, error) {
+	r, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(r) || math.IsInf(r, 0) || r <= 0 {
+		return 0, fmt.Errorf("argument --rate: invalid value %q (expected a positive number of requests per second)", raw)
+	}
+	return r, nil
+}
+
 func printUsage(w io.Writer) {
 	fmt.Fprint(w, `usage: safaribooks [--cookies <PATH>] [--kindle] [--preserve-log]
-                   [--workers <N>] [--help]
+                   [--workers <N>] [--rate <N>] [--help]
                    <BOOK ID> [<BOOK ID> ...]
 `)
 }
@@ -215,6 +247,9 @@ optional arguments:
                        isn't any error.
   --workers <N>        Concurrent download/parse workers (default: CPU-based,
                        capped at 16).
+  --rate <N>           Maximum outbound HTTP requests per second across all
+                       workers (default: 5). Lower this if the CDN starts
+                       returning 403; raise it for faster downloads.
   --help               Show this help message.
 `)
 }

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -18,7 +20,96 @@ import (
 const (
 	acceptDefault = "application/json, text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8"
 	acceptJSON    = "application/json"
+
+	defaultRetries   = 5
+	defaultRetryBase = 2 * time.Second
+	defaultCooldown  = 30 * time.Second
+	maxRetryDelay    = 2 * time.Minute
+
+	cdnBlockedMsg = "O'Reilly's CDN temporarily blocked this client (HTTP 403). " +
+		"Wait a few minutes and retry; `cookies.json` is still valid."
 )
+
+// requestPacer spaces outbound requests and can pause every worker when the
+// CDN asks us to back off. A nil pacer means no pacing.
+type requestPacer struct {
+	mu           sync.Mutex
+	interval     time.Duration
+	next         time.Time
+	blockedUntil time.Time
+}
+
+func newRequestPacer(perSecond float64) *requestPacer {
+	if perSecond <= 0 {
+		return nil
+	}
+	return &requestPacer{interval: time.Duration(float64(time.Second) / perSecond)}
+}
+
+func (p *requestPacer) wait(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	for {
+		p.mu.Lock()
+		now := time.Now()
+		start := now
+		if p.next.After(start) {
+			start = p.next
+		}
+		if p.blockedUntil.After(start) {
+			start = p.blockedUntil
+		}
+		if !start.After(now) {
+			p.next = now.Add(p.jitter())
+			p.mu.Unlock()
+			return nil
+		}
+		p.mu.Unlock()
+		if err := sleepContext(ctx, start.Sub(now)); err != nil {
+			return err
+		}
+	}
+}
+
+// jitter returns the interval with +/- 25% noise. Perfectly even spacing looks
+// synthetic to bot filters, and small variance keeps the average rate intact.
+func (p *requestPacer) jitter() time.Duration {
+	if p.interval <= 0 {
+		return 0
+	}
+	spread := int64(p.interval / 4)
+	if spread <= 0 {
+		return p.interval
+	}
+	return p.interval + time.Duration(rand.Int63n(2*spread+1)) - time.Duration(spread)
+}
+
+func (p *requestPacer) block(d time.Duration) {
+	if p == nil || d <= 0 {
+		return
+	}
+	p.mu.Lock()
+	until := time.Now().Add(d)
+	if until.After(p.blockedUntil) {
+		p.blockedUntil = until
+	}
+	p.mu.Unlock()
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 type trackingJar struct {
 	mu     sync.Mutex
@@ -77,6 +168,27 @@ type Client struct {
 	jar         *trackingJar
 	display     *Display
 	cookiesPath string
+
+	pacer     *requestPacer
+	retries   int
+	retryBase time.Duration
+	cooldown  time.Duration
+
+	noticeMu   sync.Mutex
+	lastNotice time.Time
+}
+
+// reportRateLimit tells the user why the download stalled. Parallel workers hit
+// the same block together, so it prints at most once per cooldown window.
+func (c *Client) reportRateLimit() {
+	c.noticeMu.Lock()
+	if time.Since(c.lastNotice) < c.cooldown {
+		c.noticeMu.Unlock()
+		return
+	}
+	c.lastNotice = time.Now()
+	c.noticeMu.Unlock()
+	c.display.Info(fmt.Sprintf("O'Reilly CDN is rate-limiting requests; pausing %s before retrying.", c.cooldown), false)
 }
 
 func newClient(cfg Config, d *Display, cookies map[string]string) (*Client, error) {
@@ -108,6 +220,19 @@ func newClient(cfg Config, d *Display, cookies map[string]string) (*Client, erro
 		timeout = 60 * time.Second
 	}
 
+	retries := cfg.Retries
+	if retries <= 0 {
+		retries = defaultRetries
+	}
+	retryBase := cfg.RetryBase
+	if retryBase <= 0 {
+		retryBase = defaultRetryBase
+	}
+	cooldown := cfg.Cooldown
+	if cooldown <= 0 {
+		cooldown = defaultCooldown
+	}
+
 	c := &Client{
 		http: &http.Client{
 			Transport: transport,
@@ -122,6 +247,10 @@ func newClient(cfg Config, d *Display, cookies map[string]string) (*Client, erro
 		jar:         jar,
 		display:     d,
 		cookiesPath: cfg.CookiesPath,
+		pacer:       newRequestPacer(cfg.Rate),
+		retries:     retries,
+		retryBase:   retryBase,
+		cooldown:    cooldown,
 	}
 
 	// O'Reilly session cookies are set on .oreilly.com. Set them as a domain
@@ -170,17 +299,10 @@ func (c *Client) Get(ctx context.Context, rawURL, accept string, performRedirect
 	}
 
 	for redirects := 0; ; redirects++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		resp, err := c.getWithRetry(ctx, target, accept)
 		if err != nil {
 			return nil, err
 		}
-		setDefaultHeaders(req, accept)
-
-		resp, err := c.http.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		c.record(req, resp, "")
 
 		if performRedirect && isRedirect(resp.StatusCode) {
 			loc := resp.Header.Get("Location")
@@ -194,7 +316,7 @@ func (c *Client) Get(ctx context.Context, rawURL, accept string, performRedirect
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 			_ = resp.Body.Close()
 
-			next, err := req.URL.Parse(loc)
+			next, err := resp.Request.URL.Parse(loc)
 			if err != nil {
 				return nil, err
 			}
@@ -205,13 +327,142 @@ func (c *Client) Get(ctx context.Context, rawURL, accept string, performRedirect
 	}
 }
 
+// getWithRetry applies the shared request pacer and retries transient CDN
+// errors. A 403 is retried only when it is Akamai's "Access Denied" page; an
+// application/auth 403 is returned to the caller unchanged.
+func (c *Client) getWithRetry(ctx context.Context, target, accept string) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		if err := c.pacer.wait(ctx); err != nil {
+			return nil, err
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			return nil, err
+		}
+		setDefaultHeaders(req, accept)
+
+		resp, err := c.http.Do(req)
+		if err != nil {
+			if attempt >= c.retries || ctx.Err() != nil {
+				return nil, err
+			}
+			c.display.Log(fmt.Sprintf("Retrying %s after error: %v (attempt %d/%d)", target, err, attempt+1, c.retries))
+			if err := sleepContext(ctx, c.backoff(attempt)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		c.record(req, resp, "")
+
+		if attempt >= c.retries {
+			return resp, nil
+		}
+		retry, retryAfter := c.retryDecision(resp)
+		if !retry {
+			return resp, nil
+		}
+		c.display.Log(fmt.Sprintf("Retrying %s after HTTP %d (attempt %d/%d)", target, resp.StatusCode, attempt+1, c.retries))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusForbidden {
+			c.pacer.block(c.cooldown)
+			c.reportRateLimit()
+		}
+		delay := c.backoff(attempt)
+		if retryAfter > delay {
+			delay = retryAfter
+		}
+		if err := sleepContext(ctx, delay); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// retryDecision consumes the response body only when it will be retried. For a
+// non-Akamai 403 the body is restored so callers can inspect the API error.
+func (c *Client) retryDecision(resp *http.Response) (bool, time.Duration) {
+	switch resp.StatusCode {
+	case http.StatusForbidden:
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+		if err != nil {
+			return false, 0
+		}
+		if !isAkamaiBlock(resp, body) {
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			resp.ContentLength = int64(len(body))
+			return false, 0
+		}
+		return true, parseRetryAfter(resp)
+	case http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return true, parseRetryAfter(resp)
+	default:
+		if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
+			return true, parseRetryAfter(resp)
+		}
+		return false, 0
+	}
+}
+
+func (c *Client) backoff(attempt int) time.Duration {
+	d := c.retryBase
+	for i := 0; i < attempt && d < maxRetryDelay; i++ {
+		d *= 2
+	}
+	if d > maxRetryDelay {
+		d = maxRetryDelay
+	}
+	if d <= 0 {
+		return 0
+	}
+	// +/- 20% jitter so parallel workers do not retry in lockstep.
+	spread := int64(d / 5)
+	if spread <= 0 {
+		return d
+	}
+	return d + time.Duration(rand.Int63n(2*spread+1)) - time.Duration(spread)
+}
+
+func parseRetryAfter(resp *http.Response) time.Duration {
+	value := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		if d := time.Until(when); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func isAkamaiBlock(resp *http.Response, body []byte) bool {
+	if resp != nil && strings.EqualFold(resp.Header.Get("Server"), "AkamaiGHost") {
+		return true
+	}
+	return isAkamaiHTML(string(body))
+}
+
+func isAkamaiHTML(body string) bool {
+	return strings.Contains(body, "AkamaiGHost") ||
+		(strings.Contains(body, "Access Denied") && strings.Contains(body, "edgesuite")) ||
+		strings.Contains(body, "Access&#32;Denied")
+}
+
 func setDefaultHeaders(req *http.Request, accept string) {
 	req.Header.Set("Accept", accept)
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	req.Header.Set("Referer", defaultBaseURL+"/")
 	req.Header.Set("Upgrade-Insecure-Requests", "1")
 	req.Header.Set("sec-ch-ua", `"Google Chrome";v="155", "Chromium";v="155", "Not(A:Brand";v="24"`)
 	req.Header.Set("sec-ch-ua-mobile", "?0")
 	req.Header.Set("sec-ch-ua-platform", `"Linux"`)
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.Header.Set("User-Agent", userAgent)
 }
 
@@ -246,6 +497,9 @@ func (c *Client) GetJSON(ctx context.Context, rawURL, what string) (any, error) 
 		return nil, c.display.Fatal("API: unable to retrieve " + what + ".")
 	}
 	_ = body
+	if status == http.StatusForbidden && isAkamaiHTML(body) {
+		return nil, c.display.FatalKeep("API: " + cdnBlockedMsg)
+	}
 	if status != http.StatusOK {
 		obj := any(map[string]any{"detail": fmt.Sprintf("HTTP %d", status)})
 		if payload != nil {

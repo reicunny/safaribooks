@@ -42,6 +42,9 @@ func (a *API) CheckLogin(ctx context.Context) error {
 		Body:    truncateString(string(body), 4096),
 	})
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusForbidden && isAkamaiBlock(resp, body) {
+			return a.display.FatalKeep("Login: " + cdnBlockedMsg)
+		}
 		return a.display.Fatal("Authentication issue: unable to access profile page.")
 	}
 	if strings.Contains(string(body), `"user_type":"Expired"`) {

@@ -12,7 +12,7 @@ const (
 	profilePath    = "/profile/"
 
 	userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) " +
-		"HeadlessChrome/155.0.0.0 Safari/537.36"
+		"Chrome/155.0.0.0 Safari/537.36"
 )
 
 // Config holds everything the downloader needs. Paths in it are absolute.
@@ -26,6 +26,15 @@ type Config struct {
 	Timeout     time.Duration
 	Stdout      io.Writer
 	Stderr      io.Writer
+
+	// Rate limits outbound HTTP requests per second across all workers. Zero
+	// disables pacing (used by tests and library callers).
+	Rate float64
+	// Retries, RetryBase and Cooldown tune transient-error handling. Zero
+	// values select the defaults in newClient.
+	Retries   int
+	RetryBase time.Duration
+	Cooldown  time.Duration
 
 	// Console and Progress are optional. runCLI shares one Console across all
 	// books so the logo and live progress bars are global to the run.
